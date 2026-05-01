@@ -1,0 +1,492 @@
+================================================================================
+TPM Driver Security Review (drivers/char/tpm)
+Threat Model: Hardware TPM is fully attacker-controlled. The kernel must
+              survive any malicious response, command code, length field,
+              size field, or status flag returned from the TPM.
+Scope:        Code that consumes data flowing from the hardware TPM into
+              the kernel. Data that comes only from BIOS/EFI tables (e.g.
+              the measured event log produced before kernel boot) is out
+              of scope per the request.
+================================================================================
+
+
+--------------------------------------------------------------------------------
+Finding 1: OOB read driven by attacker-controlled "public area" length in
+           TPM2_CreatePrimary response parsing
+File:      drivers/char/tpm/tpm2-sessions.c
+Function:  tpm2_parse_create_primary()
+Lines:     1097-1115
+Severity:  HIGH (OOB kernel read, possible kernel oops, info leak via
+           /sys/class/tpm/tpmN/null_name)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    param_len = tpm_buf_read_u32(buf, &offset_r);     /* TPM-supplied */
+    param_len += TPM_HEADER_SIZE;
+    if (param_len + 8 > total_len)                    /* checks param_len */
+            return -EINVAL;
+    len = tpm_buf_read_u16(buf, &offset_r);           /* TPM-supplied u16 */
+    offset_t = offset_r;
+    if (name) {
+            put_unaligned_be16(TPM_ALG_SHA256, name);
+            sha256(&buf->data[offset_r], len, name + 2);   /* <-- OOB */
+    }
+
+`buf->data` is a single PAGE_SIZE allocation (`__get_free_page(GFP_KERNEL)` in
+tpm_buf_init()). `len` is a 16-bit value read straight out of the TPM response
+("size" field of the TPM2B_PUBLIC structure) and can therefore be any value
+between 0 and 65535. The check at line 1105 only constrains `param_len`; it
+does NOT bound `len`. The bounds check that does cover `len`
+("if (offset_r > param_len)") is performed only AFTER the sha256() call, on
+lines 1188-1189.
+
+Consequence: when a malicious TPM sets the size field to a value larger than
+the buffer (e.g. 0xFFFF) the SHA-256 implementation is asked to read up to
+~61 KiB past the end of the page. Two impacts follow:
+
+  1. The 32-byte digest of the OOB region is stored into chip->null_key_name
+     and is exposed to any local user via the world-readable sysfs file
+     /sys/class/tpm/tpmN/null_name (see tpm-sysfs.c:319). This is a
+     KASLR-quality kernel memory disclosure oracle.
+
+  2. If the page allocator gave out the last page of a slab/zone the OOB
+     read can traverse into unmapped memory and crash the kernel
+     (CONFIG_DEBUG_PAGEALLOC, vmemmap holes, etc.).
+
+The path is reachable on every TPM-2.0 chip that supports HMAC sessions
+(CONFIG_TCG_TPM2_HMAC=y) because tpm2_create_null_primary() runs at boot from
+tpm2_sessions_init(), and a malicious TPM only has to answer ContextLoad with
+TPM_RC_INTEGRITY once to force this code path on every following session
+acquisition (see tpm2_load_null()).
+
+10-year-old explanation:
+Imagine the kernel asks the TPM "what does your public key look like?" and
+the TPM is supposed to write the answer on a small whiteboard and tell you
+how big the answer is. The TPM lies and says "my answer is 65,000 letters
+long" even though only a few hundred letters fit on the whiteboard. The
+kernel then takes a photograph of "the whole 65,000 letters" - so it
+photographs the whiteboard PLUS the wall, the curtains, and whatever secret
+notes were stuck next to it. It then prints out a fingerprint of that whole
+photo and lets anyone on the computer see the fingerprint - leaking secrets.
+And if there's nothing past the wall, the kernel falls off the edge and
+crashes.
+
+
+--------------------------------------------------------------------------------
+Finding 2: Heap OOB read and OOB memset in IBM vTPM receive path
+File:      drivers/char/tpm/tpm_ibmvtpm.c
+Function:  tpm_ibmvtpm_recv() / ibmvtpm_crq_process()
+Lines:     105-130, 522-554
+Severity:  HIGH (heap OOB read returned to userspace + heap OOB write)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    case VTPM_GET_RTCE_BUFFER_SIZE_RES:
+        ...
+        ibmvtpm->rtce_size = be16_to_cpu(crq->len);            /* attacker A */
+        ibmvtpm->rtce_buf  = kmalloc(ibmvtpm->rtce_size, ...); /* sized A    */
+    ...
+    case VTPM_TPM_COMMAND_RES:
+        ibmvtpm->res_len = be16_to_cpu(crq->len);              /* attacker B */
+    ...
+    static int tpm_ibmvtpm_recv(struct tpm_chip *chip, u8 *buf, size_t count)
+    {
+        u16 len = ibmvtpm->res_len;             /* B, completely TPM driven  */
+
+        if (count < len) ...                    /* checks dst, NOT src       */
+
+        memcpy(buf, ibmvtpm->rtce_buf, len);    /* OOB read of len-A bytes   */
+        memset(ibmvtpm->rtce_buf, 0, len);      /* OOB write of len-A bytes  */
+    }
+
+The hypervisor backend (which is the "hardware" for ibmvtpm) controls both
+A (the buffer size advertised at probe) and B (the per-response length).
+There is no relation enforced between the two, so a malicious backend can
+advertise A=64 at probe time and then return B=65535 on a single command.
+
+memcpy() then reads (B-A) bytes of adjacent kernel heap into `buf`, which is
+later copied straight back to userspace via tpm_common_read(); the immediately
+following memset() zeroes those same out-of-bounds bytes - a primitive
+heap write-where in addition to the read.
+
+10-year-old explanation:
+The TPM has a small mailbox - say, 64 letters fit in it. When mail comes,
+the TPM hangs a tag on it that says "this stack of mail is 65,000 letters
+long". The kernel believes the tag, scoops up 65,000 letters from the
+mailbox (most of which actually belong to the neighbours), hands them to
+the user, and then erases all 65,000 spots - including the neighbours'
+mailboxes.
+
+
+--------------------------------------------------------------------------------
+Finding 3: Sysfs PCRs file - heap OOB write driven by attacker-controlled
+           num_pcrs from TPM_CAP_PROP_PCR
+File:      drivers/char/tpm/tpm-sysfs.c
+Function:  pcrs_show()
+Lines:     82-114
+Severity:  HIGH (kernel heap OOB write of user-controlled length)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    if (tpm1_getcap(chip, TPM_CAP_PROP_PCR, &cap, ..., sizeof(cap.num_pcrs)))
+            ...
+    num_pcrs = be32_to_cpu(cap.num_pcrs);           /* TPM-supplied 32-bit */
+    for (i = 0; i < num_pcrs; i++) {
+            if (tpm1_pcr_read(chip, i, digest)) {
+                    str = buf;                      /* on read failure, restart */
+                    break;
+            }
+            str += sprintf(str, "PCR-%02d: ", i);
+            for (j = 0; j < TPM_DIGEST_SIZE; j++)
+                    str += sprintf(str, "%02X ", digest[j]);
+            str += sprintf(str, "\n");
+    }
+
+`buf` is a single PAGE_SIZE sysfs scratch page. Each iteration unconditionally
+prints ~70 bytes via plain `sprintf` (no length-bounded variant). Roughly 58
+PCR lines fill PAGE_SIZE; any value of num_pcrs above this threshold causes
+sprintf to overflow the sysfs buffer.
+
+A malicious TPM 1.x simply returns a TPM_GetCapability response with num_pcrs
+set to a value larger than 58 and replies with a valid digest to every
+TPM_PCRRead, satisfying both the loop counter and the inner success check.
+The result is a controllable, multi-kilobyte stack of formatted bytes written
+past the end of the kobj page, corrupting whatever follows it. Triggering
+only requires a privileged read of /sys/class/tpm/tpm0/pcrs, but the file's
+mode is 0444 (world-readable), and the kernel itself reads it indirectly in
+some distro init scripts.
+
+10-year-old explanation:
+The kernel asks the TPM "how many shelves of PCR values do you have?" and
+the TPM cheats by saying "one billion!". The kernel then writes one billion
+shelf-labels into a notebook that only has 60 lines, scribbling over every
+notebook on the desk after it.
+
+
+--------------------------------------------------------------------------------
+Finding 4: tpm2_get_pcr_allocation - undersized bounds check before memcpy,
+           and stack OOB read driven by size_of_select
+File:      drivers/char/tpm/tpm2-cmd.c
+Function:  tpm2_get_pcr_allocation()
+Lines:     589-616
+Severity:  MEDIUM (kernel stack OOB read, response-driven; minor write of
+           uninitialized bytes into chip state)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    for (i = 0; i < nr_possible_banks; i++) {
+            pcr_select_offset = marker +
+                    offsetof(struct tpm2_pcr_selection, size_of_select);
+            if (pcr_select_offset >= end) {                   /* checks +2 only */
+                    rc = -EFAULT;
+                    break;
+            }
+
+            memcpy(&pcr_selection, marker, sizeof(pcr_selection)); /* copies 6  */
+            ...
+            pcr_select_offset = memchr_inv(pcr_selection.pcr_select, 0,
+                                           pcr_selection.size_of_select);
+
+Two distinct issues, both caused by trusting fields that originate from the
+TPM_GetCapability(TPM2_CAP_PCRS) response:
+
+A. The bounds check guarantees only that `marker + 2` is still inside the
+   response (`< end`). The subsequent `memcpy(..., sizeof(pcr_selection))`
+   copies 6 bytes (struct tpm2_pcr_selection is 2+1+3 packed). Up to 4 bytes
+   of uninitialized PAGE_SIZE-allocator memory beyond the actual response
+   are read.
+
+B. `pcr_selection.size_of_select` is a u8 attacker-controlled field that
+   can take any value 0..255. `pcr_selection.pcr_select` is a 3-byte
+   array on the kernel stack. memchr_inv() therefore reads up to 252
+   bytes past `pcr_select` straight into adjacent stack memory.
+
+(B) is the more interesting consequence: any non-zero stack byte is treated
+as "this bank is allocated", so the malicious TPM can deterministically
+flip the kernel's view of which PCR banks exist by tickling stack contents.
+
+10-year-old explanation:
+The kernel checks "I can see at least the first two letters of this label,
+that's enough", but then it actually reads the next four letters too -
+those four letters are whatever was lying on the desk. Worse, a number on
+the label tells the kernel "now look at the next 255 letters of the
+fingerprint" - but the fingerprint is only 3 letters long, so the kernel
+reads 252 letters of whatever its own pencil notes had scribbled nearby
+to decide what to do.
+
+
+--------------------------------------------------------------------------------
+Finding 5: tpm2_pcr_read returns uninitialized page-allocator data as the
+           PCR value when min_rsp_body_length is zero
+File:      drivers/char/tpm/tpm2-cmd.c
+Function:  tpm2_pcr_read()
+Lines:     142-169
+Severity:  MEDIUM (kernel info leak to userspace via PCR sysfs files;
+           also misleads in-kernel users like IMA into trusting garbage)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    rc = tpm_transmit_cmd(chip, &buf, 0, "attempting to read a pcr value");
+                                  ^^^ min_rsp_body_length = 0
+    ...
+    out = (struct tpm2_pcr_read_out *)&buf.data[TPM_HEADER_SIZE];
+    digest_size = be16_to_cpu(out->digest_size);
+    if (digest_size > sizeof(digest->digest) ||
+        (!digest_size_ptr && digest_size != expected_digest_size)) {
+            rc = -EINVAL;
+            goto out;
+    }
+    ...
+    memcpy(digest->digest, out->digest, digest_size);
+
+`min_rsp_body_length` is passed as 0, meaning tpm_transmit_cmd() only
+verifies that the response is at least TPM_HEADER_SIZE (10) bytes long.
+However the code immediately dereferences fields located 18+ bytes past
+the header (`digest_size`) and bytes 20+ for the digest payload itself.
+
+`buf->data` is allocated with `__get_free_page(GFP_KERNEL)` which is NOT
+zeroed - it contains whatever the previous owner of that page left. A
+malicious TPM that returns the minimal legal response (just a 10-byte
+header carrying TPM_RC_SUCCESS and length=10) makes the kernel:
+
+   - read `digest_size` from offset 28 of the freshly allocated page
+     (uninitialized);
+   - if that value happens to be <= 64 and equal to the bank's expected
+     size, copy `digest_size` bytes of stale page content out as the
+     PCR value.
+
+Because PCR values are routinely surfaced to userspace via the sysfs files
+created in tpm-sysfs.c (pcr-sha256/0, pcr-sha1/0, ...), and to the IMA/EVM
+subsystems for measurement decisions, this is both an info leak and a
+trust-decision corruption primitive.
+
+10-year-old explanation:
+The kernel asks the TPM "please write the PCR fingerprint on this slip of
+paper". The TPM hands back a blank slip and only writes "OK" at the top.
+The kernel looks at where the fingerprint should be, finds whatever scrap
+was left on that slip from the previous owner, and tells the user "here
+is your fingerprint". The user trusts it.
+
+
+--------------------------------------------------------------------------------
+Finding 6: tpm2_load_context trusts attacker-controlled blob_size from
+           previously saved (TPM-produced) context blob
+File:      drivers/char/tpm/tpm2-space.c
+Function:  tpm2_load_context()
+Lines:     71-123
+Severity:  MEDIUM (kernel buffer over-read; can be amplified to send
+           kernel heap content back to the TPM)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    ctx = (struct tpm2_context *)&buf[*offset];
+    body_size = sizeof(*ctx) + be16_to_cpu(ctx->blob_size);   /* TPM data  */
+    tpm_buf_append(&tbuf, &buf[*offset], body_size);          /* OOB read  */
+
+`buf` here is `space->context_buf`, which is a kmalloc()'d buffer of fixed
+size TPM2_SPACE_BUFFER_SIZE (16 KiB). It was filled by tpm2_save_context()
+straight from a previous TPM response. The TPM is free to set blob_size to
+any 16-bit value, irrespective of how many bytes it actually emitted in
+the context blob. There is no validation that
+
+        *offset + sizeof(*ctx) + blob_size <= space->buf_size
+
+before tpm_buf_append() is asked to splice that many bytes into the
+outgoing command buffer. tpm_buf_append() limits its destination side
+(PAGE_SIZE), but reads the source unconditionally - so up to ~PAGE_SIZE
+bytes of adjacent kmalloc heap can be read out and shipped back to the
+TPM in the next ContextLoad command, giving the malicious TPM a heap
+exfiltration channel.
+
+A second consequence: `*offset += body_size` advances the cursor by the
+attacker-controlled amount, mis-aligning the next iteration of
+tpm2_load_space() so that one saved context's bytes are interpreted as
+the header of the next.
+
+10-year-old explanation:
+The kernel keeps the TPM's "save game" in a folder. The save game has a
+note at the top saying "I am 8 pages long". The TPM lies and writes "I
+am 100 pages long" - so when the kernel hands the save game back to the
+TPM it grabs 100 pages out of the folder, including 92 pages that
+belonged to other save games, and gives them all to the TPM.
+
+
+--------------------------------------------------------------------------------
+Finding 7: tpm1_getcap copies the full size of a union from a response
+           sized only by min_cap_length
+File:      drivers/char/tpm/tpm1-cmd.c
+Function:  tpm1_getcap()
+Lines:     482-512
+Severity:  LOW-MEDIUM (kernel info leak / use of uninitialized data in
+           callers that depend on bytes beyond `min_cap_length`)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    rc = tpm_transmit_cmd(chip, &buf, min_cap_length, desc);
+    if (!rc)
+            *cap = *(cap_t *)&buf.data[TPM_HEADER_SIZE + 4];
+
+`min_cap_length` only guarantees that *that many* bytes of the response
+body are present; the assignment then copies sizeof(cap_t) bytes (the size
+of the largest member of the union, which is the 22-byte permanent_flags_t
+on TPM 1.2). When the TPM returns a short body and the caller asked for a
+small member (e.g. sizeof(cap.num_pcrs)==4), the kernel reads up to 18
+bytes of unrelated page-allocator content into the union and uses them.
+
+Because the destination is a stack-local cap_t in the caller, this turns
+into:
+
+  - TPM_CAP_PROP_PCR (pcrs_show): num_pcrs is the only validated field,
+    but the loop later in the caller relies on it - already the engine
+    of finding 3.
+  - TPM_CAP_PROP_TIS_TIMEOUT (tpm1_get_timeouts): only the 16-byte
+    timeout struct is validated, but the union read is 22 bytes; the
+    extra bytes are written to *cap and silently discarded - currently
+    benign, fragile under future refactor.
+  - TPM_CAP_FLAG_PERM (enabled_show, active_show): caller dereferences
+    cap.perm_flags fields beyond what is guaranteed by min_cap_length
+    when the TPM truncates the response.
+
+10-year-old explanation:
+The kernel says "give me the first 4 letters of your name". The TPM gives
+4 letters but the kernel grabs 22 letters anyway, filling in the rest
+with random pencil marks from the desk - and then trusts the entire
+22-letter "name".
+
+
+--------------------------------------------------------------------------------
+Finding 8: tpm1_get_timeouts uses TPM-supplied microsecond values without
+           upper bound, leading to multi-minute soft-locked command paths
+File:      drivers/char/tpm/tpm1-cmd.c
+Function:  tpm1_get_timeouts()
+Lines:     342-460
+Severity:  LOW (denial of service / livelock)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    timeout_chip[0] = be32_to_cpu(cap.timeout.a);
+    timeout_chip[1] = be32_to_cpu(cap.timeout.b);
+    timeout_chip[2] = be32_to_cpu(cap.timeout.c);
+    timeout_chip[3] = be32_to_cpu(cap.timeout.d);
+    memcpy(timeout_eff, timeout_chip, sizeof(timeout_eff));
+    ...
+    chip->timeout_a = usecs_to_jiffies(timeout_eff[0]);
+    ...
+    chip->duration[TPM_LONG] =
+            usecs_to_jiffies(be32_to_cpu(cap.duration.tpm_long));
+
+There is no upper bound enforced on these per-ordinal durations or on the
+TIS timeouts. A malicious TPM can return 0xFFFFFFFF microseconds (~71
+minutes) for every ordinal. tpm_calc_ordinal_duration() uses
+chip->duration[] when waiting for command completion, so a single bad
+"GetCapability(TIS_DURATION)" turns every subsequent TPM command issued
+by the kernel - including ones synchronously called from suspend/resume
+and from the security subsystem - into a process that is unkillable for
+the duration of the timeout.
+
+This is a soft DoS only (the system can still be reset and the process
+that holds the TPM can be SIGKILLed via signal-handling in the wait path
+on 1.x), but it can deadlock boot or suspend.
+
+10-year-old explanation:
+The TPM tells the kernel "every command I receive can take up to 70
+minutes - please be patient". The kernel believes this and waits 70
+minutes for every reply, locking up anyone who needs the TPM.
+
+
+--------------------------------------------------------------------------------
+Finding 9: tpm_buf_append_name uses uninitialized name_size_alg when a
+           caller-supplied name is paired with a permanent/volatile/NV
+           handle returned from the TPM
+File:      drivers/char/tpm/tpm2-sessions.c
+Function:  tpm_buf_append_name()
+Lines:     251-313
+Severity:  MEDIUM (uninitialized stack variable used as memcpy length;
+           reachable when handle (TPM-influenced) and name (caller-supplied)
+           are both present)
+--------------------------------------------------------------------------------
+
+Vulnerability flow:
+
+    if (mso == TPM2_MSO_PERSISTENT ||
+        mso == TPM2_MSO_VOLATILE ||
+        mso == TPM2_MSO_NVRAM) {
+            if (!name) {
+                    ret = tpm2_read_public(chip, handle, auth->name[slot]);
+                    if (ret < 0)
+                            goto err;
+                    name_size_alg = ret;     /* set only on this branch */
+            }
+    } else {
+            ...
+    }
+
+    auth->name_h[slot] = handle;
+    if (name)
+            memcpy(auth->name[slot], name, name_size_alg);  /* uninit length */
+
+`name_size_alg` is only assigned inside the `!name` branch. When `name`
+is non-NULL and the handle's MSO indicates a persistent/volatile/NV
+object, the function falls through to the memcpy() below with
+`name_size_alg` still uninitialized. The handle value is influenced by
+the TPM (a previous response gave it back to the kernel and it was
+remembered as a transient mapping), so an attacker that arranges for
+the kernel to pass a non-NULL name through this code path - which the
+in-tree key/keyring code does - can convert "memcpy(dst, src, garbage)"
+into either:
+
+  - reading past `name`, or
+  - writing past auth->name[slot] (which is sized 2 + SHA512_DIGEST_SIZE),
+
+depending on what stack bytes happen to occupy `name_size_alg` at the
+call site.
+
+10-year-old explanation:
+The kernel has a recipe that says "if X happens, find the size of the
+cake and write it down. Later, copy the cake using that written-down
+size." But there's a missing step: when X *doesn't* happen, the size is
+never written down, and the kernel still tries to read it - copying a
+random number of cake-bytes around.
+
+
+================================================================================
+General observations
+================================================================================
+
+* The buffer abstraction in tpm-buf.c is *self-bounded* (tpm_buf_read_*
+  and tpm_buf_append silently mark a flag on overflow). However, none of
+  the callers in tpm2-cmd.c, tpm1-cmd.c, tpm2-space.c or tpm2-sessions.c
+  consult that flag (TPM_BUF_BOUNDARY_ERROR). They instead rely on each
+  individual size check, leaving multiple paths in which a successful
+  return value (0) actually reflects silent truncation. A defensive
+  audit pass that requires every parser to check the flag once before
+  acting on parsed values would close most of findings 1, 4, 5, 6.
+
+* Several response parsers pass `min_rsp_body_length = 0` to
+  tpm_transmit_cmd() but then dereference fields well past the header
+  (e.g. tpm2_pcr_read, tpm2_get_tpm_pt, tpm2_probe). For all of these,
+  the page allocator is used (__get_free_page), so the post-header
+  region is uninitialized memory rather than guaranteed zero. Callers
+  expose this memory via PCR sysfs / hwrng / null_name attributes.
+
+* Drivers that map MMIO regions whose size is read from the TPM itself
+  (tpm_crb.c) compute `priv->cmd_size` from `ctrl_cmd_size`/`ctrl_rsp_size`
+  registers but only use this size when *sending*. crb_recv() trusts the
+  response-declared length against the *upper* layer's buffer (count) only,
+  not against the actually-mapped MMIO window, so a TPM that advertises a
+  small cmd_size and then claims a larger response length can drive
+  memcpy_fromio() past the mapped region. The exact effect is
+  arch-specific (returns 0xFF on most x86 platforms; can cause
+  SError/MCE on others).
+
+================================================================================
+End of report.
+================================================================================
